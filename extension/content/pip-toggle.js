@@ -84,40 +84,40 @@
     return videos[0];
   }
 
+  const DOUYIN_PIP_SELECTOR =
+    "dy-icon.douyin-player-inpicture, .douyin-player-inpicture, xg-icon.xgplayer-pip, .xgplayer-pip";
+  const DOUYIN_PLAYER_SELECTOR =
+    ".douyin-player, .xgplayer, .basePlayerContainer, [data-e2e*='video-player']";
+
   function findDouyinPipIcon() {
     // 1. 最优先：从抖音当前激活的视频卡片 [data-e2e="feed-active-video"] 内查找
     const activeSlide = findActiveDouyinSlide();
     if (activeSlide) {
-      const activeBtn = activeSlide.querySelector(
-        "xg-icon.xgplayer-pip, .xgplayer-pip"
-      );
+      const activeBtn = queryDeep(DOUYIN_PIP_SELECTOR, activeSlide);
       if (activeBtn instanceof HTMLElement) return activeBtn;
     }
 
-    // 2. 其次：从当前播放的 video 所在的 xgplayer 容器内找 .xgplayer-pip
+    // 2. 其次：从当前播放的 video 所在的 douyin-player / xgplayer 容器内找小窗按钮
     const video = findLargestVideo();
     const playerContainer =
       video?.closest('[data-e2e="feed-active-video"]') ||
-      video?.closest(".xgplayer") ||
-      video?.closest("[data-e2e*='video-player']") ||
+      video?.closest(DOUYIN_PLAYER_SELECTOR) ||
       video?.parentElement?.parentElement;
     if (playerContainer) {
-      const scopedBtn = playerContainer.querySelector(
-        "xg-icon.xgplayer-pip, .xgplayer-pip"
-      );
+      const scopedBtn = queryDeep(DOUYIN_PIP_SELECTOR, playerContainer);
       if (scopedBtn instanceof HTMLElement) return scopedBtn;
     }
 
-    // 3. 兜底：在所有 .xgplayer-pip 中按所在播放器是否在视口及是否正在播放排序
+    // 3. 兜底：在所有小窗按钮中按所在播放器是否在视口及是否正在播放排序
     const allBtns = [
-      ...document.querySelectorAll("xg-icon.xgplayer-pip, .xgplayer-pip"),
+      ...document.querySelectorAll(DOUYIN_PIP_SELECTOR),
     ].filter((el) => el instanceof HTMLElement);
     if (!allBtns.length) return null;
     allBtns.sort((a, b) => {
       const scoreBtn = (btn) => {
         let s = 0;
         if (btn.closest?.('[data-e2e="feed-active-video"]')) s += 30;
-        const player = btn.closest?.(".xgplayer") || btn;
+        const player = btn.closest?.(DOUYIN_PLAYER_SELECTOR) || btn;
         if (isInViewport(player)) s += 15;
         const v = player.querySelector?.("video");
         if (v && !v.paused) s += 20;
@@ -151,9 +151,9 @@
       const activeSlide = findActiveDouyinSlide();
       const video = findLargestVideo();
       const root =
-        activeSlide?.querySelector(".xgplayer") ||
-        video?.closest(".xgplayer") ||
-        document.querySelector(".xgplayer");
+        activeSlide?.querySelector(".douyin-player, .xgplayer") ||
+        video?.closest(".douyin-player, .xgplayer") ||
+        document.querySelector(".douyin-player, .xgplayer");
       root?.dispatchEvent(
         new MouseEvent("mousemove", { bubbles: true, cancelable: true })
       );
@@ -162,13 +162,12 @@
 
   function triggerDouyinPipIconClick(btn) {
     if (!btn) return false;
-    // 抖音 xgplayer 的小窗按钮点击事件有时绑定在内部 .xgplayer-icon 或 xg-icon 本体上，依次确保触发
-    const iconDiv = btn.querySelector(".xgplayer-icon");
-    if (iconDiv instanceof HTMLElement) {
-      iconDiv.click();
-    } else {
-      btn.click();
-    }
+    // 兼容新版 douyin-player（dy-icon.douyin-player-inpicture > div）与旧版 xgplayer（.xgplayer-icon）
+    const clickTarget =
+      btn.querySelector(".xgplayer-icon, .douyin-player-icon") ||
+      (btn.firstElementChild instanceof HTMLElement ? btn.firstElementChild : null) ||
+      btn;
+    clickTarget.click();
     return true;
   }
 
@@ -253,18 +252,36 @@
       return;
     }
 
-    // 3. 尝试点击播放器自身的画中画按钮
+    // 3. 若抖音处于网页内小窗状态（data-state !== "normal"），直接点击退出且不再触发原生 PiP 兜底
+    const douyinBtnBefore = hostKind() === "douyin" ? findDouyinPipIcon() : null;
+    if (
+      douyinBtnBefore &&
+      douyinBtnBefore.getAttribute("data-state") &&
+      douyinBtnBefore.getAttribute("data-state") !== "normal"
+    ) {
+      triggerDouyinPipIconClick(douyinBtnBefore);
+      return;
+    }
+
+    // 4. 尝试点击播放器自身的画中画按钮
     const clicked = clickPipButton();
     if (clicked) {
-      // 如果点击了抖音的 .xgplayer-pip 按钮后，由于页面在后台没有焦点或该条视频未挂载 Document PiP 导致小窗没有弹出，立刻在同一个用户手势周期内用原生 requestPictureInPicture 兜底！
+      // 如果点击了抖音的小窗按钮后，由于页面在后台没有焦点或该条视频未挂载 Document PiP 导致小窗没有弹出，
+      // 稍等 150ms 让抖音异步创建 Document PiP；若仍未打开任何画中画，再用原生 requestPictureInPicture 兜底
+      const isDouyinPipStateActive = () => {
+        const state = douyinBtnBefore?.getAttribute("data-state");
+        return Boolean(state && state !== "normal");
+      };
       if (
         !globalThis.documentPictureInPicture?.window &&
-        !document.pictureInPictureElement
+        !document.pictureInPictureElement &&
+        !isDouyinPipStateActive()
       ) {
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 150));
         if (
           !globalThis.documentPictureInPicture?.window &&
-          !document.pictureInPictureElement
+          !document.pictureInPictureElement &&
+          !isDouyinPipStateActive()
         ) {
           await tryEnterNativePip();
         }
